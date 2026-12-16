@@ -30,6 +30,9 @@ struct Device {
     std::mutex lifecycle;
     bool closed = false, reopen_required = false;
     std::map<uint32_t, std::shared_ptr<Channel>> open_channels;
+    // Channels whose wire close (opcode 7) failed or was skipped during rollback/disconnect;
+    // PassThruClose retries closing them before shutting down the device.
+    std::vector<std::shared_ptr<Channel>> unclosed_wire_channels;
 };
 std::map<uint32_t, std::shared_ptr<Device>> devices, channels;
 uint64_t next_handle = 1;
@@ -216,6 +219,11 @@ int32_t J2534_CALL PassThruClose(uint32_t id) {
             const bool periodic = retire_channel(state, *ch);
             retiring.emplace_back(std::move(ch), periodic);
         }
+        for (auto &ch : state.unclosed_wire_channels) {
+            const bool periodic = ch->periodic_untracked || !ch->periodics.empty();
+            retiring.emplace_back(std::move(ch), periodic);
+        }
+        state.unclosed_wire_channels.clear();
         std::exception_ptr error;
         for (auto &[ch, periodic] : retiring) {
             if (ch->wire_open && periodic) {
@@ -245,8 +253,7 @@ int32_t J2534_CALL PassThruConnect(uint32_t id, uint32_t protocol, uint32_t flag
         const bool supported_proto = is_can_protocol(protocol) || is_isotp_protocol(protocol);
         if (supported_proto) {
             for (const auto &[existing_id, existing] : state.open_channels) {
-                if ((!is_pin_switched_protocol(protocol) && !is_pin_switched_protocol(existing->protocol)) ||
-                    channel_node(existing->protocol) == channel_node(protocol))
+                if (is_pin_switched_protocol(protocol) == is_pin_switched_protocol(existing->protocol))
                     throw Error(ERR_CHANNEL_IN_USE, "CAN hardware is already in use");
             }
         }
@@ -276,6 +283,7 @@ int32_t J2534_CALL PassThruConnect(uint32_t id, uint32_t protocol, uint32_t flag
             state.session->add_can_receiver(channel_node(protocol), receiver);
             if (!is_pin_switched_protocol(protocol)) {
                 accepted(channel_command(state, *ch, 0x12, Bytes{1,0,0,0,6,0,0,0,14,0,0,0}));
+                ch->j1962_pins = 0x060eu;
             }
             ch->receiver = std::move(receiver);
             state.open_channels.emplace(allocated, ch);
@@ -291,6 +299,7 @@ int32_t J2534_CALL PassThruConnect(uint32_t id, uint32_t protocol, uint32_t flag
                 try { accepted(channel_command(state, *ch, 7)); ch->wire_open = false; }
                 catch (...) { state.reopen_required = true; }
             }
+            if (ch->wire_open) state.unclosed_wire_channels.push_back(std::move(ch));
             std::rethrow_exception(original);
         }
     });
@@ -307,7 +316,11 @@ int32_t J2534_CALL PassThruDisconnect(uint32_t id) {
             catch (...) { error = std::current_exception(); }
         }
         try { accepted(channel_command(state, *ch, 7)); ch->wire_open = false; }
-        catch (...) { state.reopen_required = true; throw; }
+        catch (...) {
+            state.reopen_required = true;
+            if (ch->wire_open) state.unclosed_wire_channels.push_back(std::move(ch));
+            throw;
+        }
         if (error) { state.reopen_required = true; std::rethrow_exception(error); }
     });
 }
@@ -554,6 +567,14 @@ void channel_ioctl(uint32_t channel, uint32_t ioctl_id) {
         throw Error(ERR_INVALID_IOCTL_ID, "not a channel IOCTL");
     }
 }
+// GET_CONFIG and SET_CONFIG. The channel is checked first, then the argument shape, in the vendor's
+// order (PassThruIoctl case 1 and 2): input and its list pointer must be non-null, 1..50 parameters, and
+// the output pointer must be NULL. A get reads each value from the firmware with cGetValue (0x0c) on the
+// channel node, the selector at +12 of the body and the value at response+24; a set writes it with
+// cSetValue (0x0b), selector then value. LOOPBACK never leaves the host. J1962_PINS (on *_PS channels
+// only) routes through cSetPin (0x12) with the high/low pin bytes and caches the active pin pair on the
+// channel. Unlike the vendor, which applies a list one parameter at a time and stops at the first failure,
+// a set validates every entry before writing any, so a bad value cannot leave the channel half configured.
 void config_ioctl(uint32_t channel, uint32_t ioctl_id, void *input, void *output) {
     auto owner = lookup(channel, true);
     owner.session();
